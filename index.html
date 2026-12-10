@@ -1,0 +1,637 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Убей крота VR</title>
+<style>
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #1a0f0a; font-family: system-ui, sans-serif; }
+  #info { position: absolute; top: 12px; left: 12px; right: 12px; color: #fde9c9; font-size: 14px; line-height: 1.4; pointer-events: none; text-shadow: 0 1px 2px #000; }
+  #info b { color: #ffcf5a; font-size: 16px; }
+  canvas { display: block; cursor: none; }
+</style>
+<script type="importmap">
+{ "imports": {
+  "three": "https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js",
+  "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/"
+} }
+</script>
+</head>
+<body>
+<div id="info"><b>Убей крота VR</b><br>
+В шлеме: нажми «ENTER VR», возьми молоток боковой кнопкой хвата и ударь по красной кнопке СТАРТ. A/X — подвинуть автомат к себе.<br>
+На компьютере: води мышью и кликай по кротам. Начать — клик по красной кнопке СТАРТ.</div>
+
+<script type="module">
+import * as THREE from 'three';
+import { VRButton } from 'three/addons/webxr/VRButton.js';
+import { XRControllerModelFactory } from 'three/addons/webxr/XRControllerModelFactory.js';
+
+// ---------- Рендер и сцена ----------
+const renderer = new THREE.WebGLRenderer({ antialias: true });
+renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+renderer.setSize(innerWidth, innerHeight);
+renderer.outputColorSpace = THREE.SRGBColorSpace;
+renderer.toneMapping = THREE.ACESFilmicToneMapping;
+renderer.xr.enabled = true;
+renderer.xr.setReferenceSpaceType('local-floor');
+document.body.appendChild(renderer.domElement);
+document.body.appendChild(VRButton.createButton(renderer));
+
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0x1a0f0a);
+scene.fog = new THREE.Fog(0x1a0f0a, 6, 14);
+
+const camera = new THREE.PerspectiveCamera(60, innerWidth / innerHeight, 0.02, 50);
+const DESK_CAM_POS = new THREE.Vector3(0, 1.5, 0.45);
+const DESK_CAM_LOOK = new THREE.Vector3(0, 0.95, -0.62);
+camera.position.copy(DESK_CAM_POS);
+camera.lookAt(DESK_CAM_LOOK);
+
+addEventListener('resize', () => {
+  camera.aspect = innerWidth / innerHeight;
+  camera.updateProjectionMatrix();
+  renderer.setSize(innerWidth, innerHeight);
+});
+
+const mat = (c, o = {}) => new THREE.MeshStandardMaterial({ color: c, roughness: 0.8, ...o });
+const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
+const lerp = (a, b, t) => a + (b - a) * t;
+
+function textCanvas(w, h, draw) {
+  const c = document.createElement('canvas'); c.width = w; c.height = h;
+  const x = c.getContext('2d');
+  if (draw) draw(x, w, h);
+  const t = new THREE.CanvasTexture(c); t.colorSpace = THREE.SRGBColorSpace;
+  return { c, x, t };
+}
+
+function woodTex(base, line, rx, ry) {
+  const { t } = textCanvas(256, 256, (x) => {
+    x.fillStyle = base; x.fillRect(0, 0, 256, 256);
+    for (let i = 0; i < 8; i++) {
+      x.globalAlpha = 1; x.fillStyle = line; x.fillRect(0, i * 32, 256, 2);
+      x.globalAlpha = 0.18;
+      for (let k = 0; k < 18; k++) x.fillRect(Math.random() * 256, i * 32 + 3 + Math.random() * 27, 40 + Math.random() * 90, 1);
+    }
+    x.globalAlpha = 1;
+  });
+  t.wrapS = t.wrapT = THREE.RepeatWrapping; t.repeat.set(rx, ry); t.anisotropy = 4;
+  return t;
+}
+
+// ---------- Свет ----------
+scene.add(new THREE.HemisphereLight(0xffe2c0, 0x3a2418, 0.9));
+const sun = new THREE.DirectionalLight(0xfff1dd, 1.1); sun.position.set(1, 3, 2); scene.add(sun);
+for (const [x, z, c] of [[-2, -2, 0xff9a4a], [2, -1.5, 0xff6ad5], [0, 1.2, 0xffc070]]) {
+  const l = new THREE.PointLight(c, 9, 7, 2); l.position.set(x, 2.7, z); scene.add(l);
+  const bulb = new THREE.Mesh(new THREE.SphereGeometry(0.07, 12, 8), new THREE.MeshBasicMaterial({ color: c }));
+  bulb.position.copy(l.position); scene.add(bulb);
+  const cord = new THREE.Mesh(new THREE.CylinderGeometry(0.005, 0.005, 0.5), mat(0x111111));
+  cord.position.set(x, 3.0, z); scene.add(cord);
+}
+
+// ---------- Бар (окружение) ----------
+const floor = new THREE.Mesh(new THREE.PlaneGeometry(10, 10), mat(0xffffff, { map: woodTex('#6b4426', '#3e2512', 5, 5) }));
+floor.rotation.x = -Math.PI / 2; scene.add(floor);
+const wallMat = mat(0x5a2222);
+const lowWallMat = mat(0xffffff, { map: woodTex('#4a2c17', '#2a170a', 6, 1) });
+function wall(w, x, z, ry) {
+  const m = new THREE.Mesh(new THREE.PlaneGeometry(w, 3.3), wallMat); m.position.set(x, 1.65, z); m.rotation.y = ry; scene.add(m);
+  const p = new THREE.Mesh(new THREE.PlaneGeometry(w, 1.0), lowWallMat); p.position.set(x, 0.5, z); p.rotation.y = ry;
+  p.position.add(new THREE.Vector3(0, 0, 0.005).applyAxisAngle(new THREE.Vector3(0, 1, 0), ry)); scene.add(p);
+}
+wall(10, 0, -4.2, 0); wall(10, 0, 4.2, Math.PI); wall(8.4, -5, 0, Math.PI / 2); wall(8.4, 5, 0, -Math.PI / 2);
+const ceil = new THREE.Mesh(new THREE.PlaneGeometry(10, 8.4), mat(0x24140c)); ceil.rotation.x = Math.PI / 2; ceil.position.y = 3.3; scene.add(ceil);
+
+// стойка
+const counter = new THREE.Mesh(new THREE.BoxGeometry(4.2, 1.05, 0.6), mat(0xffffff, { map: woodTex('#5a3419', '#2f1a0a', 3, 1) }));
+counter.position.set(0, 0.525, -3.3); scene.add(counter);
+const counterTop = new THREE.Mesh(new THREE.BoxGeometry(4.4, 0.05, 0.7), mat(0x2b1a10, { roughness: 0.3 }));
+counterTop.position.set(0, 1.07, -3.3); scene.add(counterTop);
+// полки с бутылками
+const bottleColors = [0x2e8b57, 0x8b1e1e, 0xd2a03a, 0x3a5fd2, 0x9b59b6, 0x1abc9c];
+for (const y of [1.55, 2.05]) {
+  const shelf = new THREE.Mesh(new THREE.BoxGeometry(3.6, 0.04, 0.25), mat(0x3e2512)); shelf.position.set(0, y, -4.05); scene.add(shelf);
+  for (let i = 0; i < 14; i++) {
+    const c = bottleColors[(i * 7 + Math.round(y * 10)) % bottleColors.length];
+    const h = 0.22 + Math.random() * 0.1;
+    const b = new THREE.Mesh(new THREE.CylinderGeometry(0.035, 0.04, h, 10), mat(c, { roughness: 0.2, metalness: 0.1, emissive: c, emissiveIntensity: 0.25 }));
+    b.position.set(-1.6 + i * 0.245, y + 0.02 + h / 2, -4.03); scene.add(b);
+    const neck = new THREE.Mesh(new THREE.CylinderGeometry(0.012, 0.014, 0.08, 8), b.material); neck.position.set(b.position.x, y + 0.02 + h + 0.04, -4.03); scene.add(neck);
+  }
+}
+// неоновая вывеска
+{
+  const { t } = textCanvas(1024, 256, (x, w, h) => {
+    x.fillStyle = 'rgba(0,0,0,0)'; x.clearRect(0, 0, w, h);
+    x.font = 'bold 150px system-ui, sans-serif'; x.textAlign = 'center'; x.textBaseline = 'middle';
+    x.shadowColor = '#ff4fd8'; x.shadowBlur = 40; x.fillStyle = '#ffd6f6'; x.fillText('БАР «НОРА»', w / 2, h / 2);
+    x.fillText('БАР «НОРА»', w / 2, h / 2);
+  });
+  const sign = new THREE.Mesh(new THREE.PlaneGeometry(2.4, 0.6), new THREE.MeshBasicMaterial({ map: t, transparent: true, toneMapped: false }));
+  sign.position.set(0, 2.75, -4.18); scene.add(sign);
+}
+// стулья у стойки и столики
+for (let i = -1.5; i <= 1.5; i += 1) {
+  const leg = new THREE.Mesh(new THREE.CylinderGeometry(0.03, 0.05, 0.7, 10), mat(0x333333, { metalness: 0.6, roughness: 0.4 })); leg.position.set(i, 0.35, -2.75); scene.add(leg);
+  const seat = new THREE.Mesh(new THREE.CylinderGeometry(0.2, 0.2, 0.07, 18), mat(0x8b1e1e)); seat.position.set(i, 0.72, -2.75); scene.add(seat);
+}
+for (const [x, z] of [[-3, 0.5], [3, 0.5], [-3, -1.6], [3, -1.6]]) {
+  const top = new THREE.Mesh(new THREE.CylinderGeometry(0.45, 0.45, 0.04, 24), mat(0xffffff, { map: woodTex('#7a4a26', '#4a2a12', 1, 1) })); top.position.set(x, 0.75, z); scene.add(top);
+  const leg = new THREE.Mesh(new THREE.CylinderGeometry(0.04, 0.04, 0.73, 10), mat(0x222222)); leg.position.set(x, 0.37, z); scene.add(leg);
+  const cup = new THREE.Mesh(new THREE.CylinderGeometry(0.04, 0.035, 0.12, 12), mat(0xf5e6c8)); cup.position.set(x + 0.15, 0.83, z); scene.add(cup);
+}
+
+// ---------- Игровой автомат ----------
+const TOP = 0.9;                  // высота игрового поля в локальных координатах автомата
+const game = new THREE.Group();
+game.position.set(0, 0, -0.6);
+scene.add(game);
+
+const body = new THREE.Mesh(new THREE.BoxGeometry(1.06, TOP - 0.04, 0.62), mat(0xc8322b, { roughness: 0.5 }));
+body.position.y = (TOP - 0.04) / 2; game.add(body);
+const trim = new THREE.Mesh(new THREE.BoxGeometry(1.08, 0.05, 0.64), mat(0xf2c12e, { roughness: 0.4, metalness: 0.3 }));
+trim.position.y = 0.12; game.add(trim);
+const panel = new THREE.Mesh(new THREE.BoxGeometry(1.1, 0.04, 0.66), mat(0x2f9e44));
+panel.position.y = TOP - 0.02; game.add(panel);
+
+const HOLES = [];
+for (let r = 0; r < 3; r++) for (let c = 0; c < 3; c++) HOLES.push(new THREE.Vector3((c - 1) * 0.22, TOP, (r - 1) * 0.18));
+const holeMat = new THREE.MeshBasicMaterial({ color: 0x0b0604 });
+const rimMat = mat(0x6b4426);
+for (const p of HOLES) {
+  const h = new THREE.Mesh(new THREE.CircleGeometry(0.085, 24), holeMat); h.rotation.x = -Math.PI / 2; h.position.set(p.x, TOP + 0.001, p.z); game.add(h);
+  const rim = new THREE.Mesh(new THREE.TorusGeometry(0.088, 0.01, 8, 24), rimMat); rim.rotation.x = -Math.PI / 2; rim.position.set(p.x, TOP + 0.002, p.z); game.add(rim);
+}
+
+// задняя стенка с экраном
+const back = new THREE.Mesh(new THREE.BoxGeometry(1.1, 0.56, 0.06), mat(0x1f4fa8, { roughness: 0.5 }));
+back.position.set(0, TOP + 0.3, -0.36); game.add(back);
+const scr = textCanvas(1024, 480);
+const screen = new THREE.Mesh(new THREE.PlaneGeometry(0.9, 0.42), new THREE.MeshBasicMaterial({ map: scr.t, toneMapped: false }));
+screen.position.set(0, TOP + 0.3, -0.328); game.add(screen);
+{
+  const { t } = textCanvas(1024, 160, (x, w, h) => {
+    x.clearRect(0, 0, w, h); x.font = 'bold 110px system-ui, sans-serif'; x.textAlign = 'center'; x.textBaseline = 'middle';
+    x.shadowColor = '#ffd23f'; x.shadowBlur = 30; x.fillStyle = '#fff3b0'; x.fillText('УБЕЙ КРОТА', w / 2, h / 2); x.fillText('УБЕЙ КРОТА', w / 2, h / 2);
+  });
+  const s = new THREE.Mesh(new THREE.PlaneGeometry(1.1, 0.17), new THREE.MeshBasicMaterial({ map: t, transparent: true, toneMapped: false }));
+  s.position.set(0, TOP + 0.67, -0.33); game.add(s);
+  const sb = new THREE.Mesh(new THREE.BoxGeometry(1.1, 0.19, 0.05), mat(0x111111)); sb.position.set(0, TOP + 0.67, -0.36); game.add(sb);
+}
+
+// кнопка СТАРТ
+const BTN_POS = new THREE.Vector3(0.45, TOP, 0.17);
+const btnBase = new THREE.Mesh(new THREE.CylinderGeometry(0.06, 0.065, 0.02, 24), mat(0x888888, { metalness: 0.6, roughness: 0.3 }));
+btnBase.position.set(BTN_POS.x, TOP + 0.01, BTN_POS.z); game.add(btnBase);
+const startBtn = new THREE.Mesh(new THREE.CylinderGeometry(0.047, 0.05, 0.03, 24), mat(0xe02020, { emissive: 0xff2020, emissiveIntensity: 0.5 }));
+startBtn.position.set(BTN_POS.x, TOP + 0.035, BTN_POS.z); game.add(startBtn);
+{
+  const { t } = textCanvas(256, 80, (x, w, h) => { x.font = 'bold 56px system-ui, sans-serif'; x.textAlign = 'center'; x.textBaseline = 'middle'; x.fillStyle = '#fff'; x.fillText('СТАРТ', w / 2, h / 2); });
+  const l = new THREE.Mesh(new THREE.PlaneGeometry(0.12, 0.0375), new THREE.MeshBasicMaterial({ map: t, transparent: true }));
+  l.rotation.x = -Math.PI / 2; l.position.set(BTN_POS.x, TOP + 0.002, BTN_POS.z + 0.09); game.add(l);
+}
+// подставка молотка
+const restPost = new THREE.Mesh(new THREE.BoxGeometry(0.05, 0.05, 0.03), mat(0x3e2512)); restPost.position.set(-0.45, TOP + 0.025, 0.24); game.add(restPost);
+const restAnchor = new THREE.Object3D(); restAnchor.position.set(-0.45, TOP + 0.07, 0.26); game.add(restAnchor);
+
+// ---------- Кроты ----------
+const DOWN_Y = TOP - 0.25, UP_Y = TOP - 0.06;
+const moleMat = mat(0x7a5230), bellyMat = mat(0xd9b38c), white = mat(0xffffff, { roughness: 0.3 }), black = mat(0x111111, { roughness: 0.2 }), pink = mat(0xff8fa3);
+const helmetMat = mat(0xf2c12e, { metalness: 0.5, roughness: 0.35 });
+const moles = HOLES.map((p, i) => {
+  const g = new THREE.Group();
+  const b = new THREE.Mesh(new THREE.CapsuleGeometry(0.065, 0.1, 6, 14), moleMat); b.position.y = 0.115; g.add(b);
+  const belly = new THREE.Mesh(new THREE.SphereGeometry(0.05, 12, 10), bellyMat); belly.scale.set(1, 1.3, 0.5); belly.position.set(0, 0.08, 0.045); g.add(belly);
+  for (const s of [-1, 1]) {
+    const e = new THREE.Mesh(new THREE.SphereGeometry(0.016, 10, 8), white); e.position.set(s * 0.025, 0.15, 0.056); g.add(e);
+    const pu = new THREE.Mesh(new THREE.SphereGeometry(0.009, 8, 6), black); pu.position.set(s * 0.025, 0.15, 0.07); g.add(pu);
+    const paw = new THREE.Mesh(new THREE.SphereGeometry(0.022, 8, 6), bellyMat); paw.scale.set(1.2, 0.7, 1); paw.position.set(s * 0.06, 0.07, 0.04); g.add(paw);
+  }
+  const nose = new THREE.Mesh(new THREE.SphereGeometry(0.017, 10, 8), pink); nose.position.set(0, 0.125, 0.07); g.add(nose);
+  const tooth = new THREE.Mesh(new THREE.BoxGeometry(0.018, 0.016, 0.006), white); tooth.position.set(0, 0.1, 0.066); g.add(tooth);
+  const helmetG = new THREE.Group();
+  const dome = new THREE.Mesh(new THREE.SphereGeometry(0.073, 16, 8, 0, Math.PI * 2, 0, Math.PI / 2), helmetMat); helmetG.add(dome);
+  const brim = new THREE.Mesh(new THREE.CylinderGeometry(0.085, 0.085, 0.008, 20), helmetMat); helmetG.add(brim);
+  const lamp = new THREE.Mesh(new THREE.CylinderGeometry(0.014, 0.014, 0.012, 10), new THREE.MeshBasicMaterial({ color: 0xfffbe0 })); lamp.rotation.x = Math.PI / 2; lamp.position.set(0, 0.04, 0.066); helmetG.add(lamp);
+  helmetG.position.y = 0.165; g.add(helmetG);
+  g.position.set(p.x, DOWN_Y, p.z);
+  game.add(g);
+  const m = { i, g, helmetG, state: 'down', t: 0, upDur: 1, helmetOn: false, cool: 0, escaped: false };
+  g.traverse(o => { if (o.isMesh) o.userData.mole = m; });
+  return m;
+});
+
+// ---------- Молоток ----------
+const mallet = new THREE.Group();
+{
+  const handle = new THREE.Mesh(new THREE.CylinderGeometry(0.013, 0.016, 0.32, 12), mat(0xc79a5b)); handle.rotation.x = Math.PI / 2; handle.position.z = -0.13; mallet.add(handle);
+  const wrap = new THREE.Mesh(new THREE.CylinderGeometry(0.019, 0.019, 0.1, 12), mat(0xb3261e)); wrap.rotation.x = Math.PI / 2; wrap.position.z = -0.0; mallet.add(wrap);
+  const head = new THREE.Mesh(new THREE.CylinderGeometry(0.05, 0.05, 0.13, 20), mat(0xd8432f, { roughness: 0.5 })); head.position.z = -0.31; mallet.add(head);
+  for (const s of [-1, 1]) {
+    const cap = new THREE.Mesh(new THREE.CylinderGeometry(0.053, 0.053, 0.02, 20), mat(0xf2c12e, { roughness: 0.4 })); cap.position.set(0, s * 0.066, -0.31); mallet.add(cap);
+  }
+}
+scene.add(mallet);
+const HEAD_LOCAL = new THREE.Vector3(0, 0, -0.31);
+const HOLD_OFFSET = new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(1, 0, 0), -0.35);
+
+// ---------- Звук (синтез, без файлов) ----------
+let actx = null;
+function ac() {
+  if (!actx) { try { actx = new (window.AudioContext || window.webkitAudioContext)(); } catch (e) { return null; } }
+  if (actx.state === 'suspended') actx.resume();
+  return actx;
+}
+addEventListener('pointerdown', () => ac(), { capture: true });
+function tone({ f = 440, f2 = null, type = 'sine', dur = 0.15, vol = 0.3, delay = 0 }) {
+  const a = ac(); if (!a) return;
+  const t = a.currentTime + delay, o = a.createOscillator(), g = a.createGain();
+  o.type = type; o.frequency.setValueAtTime(f, t); if (f2) o.frequency.exponentialRampToValueAtTime(f2, t + dur);
+  g.gain.setValueAtTime(vol, t); g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+  o.connect(g).connect(a.destination); o.start(t); o.stop(t + dur + 0.02);
+}
+function noise(dur, vol, freq = 800) {
+  const a = ac(); if (!a) return;
+  const buf = a.createBuffer(1, Math.floor(a.sampleRate * dur), a.sampleRate), d = buf.getChannelData(0);
+  for (let i = 0; i < d.length; i++) d[i] = (Math.random() * 2 - 1) * (1 - i / d.length);
+  const s = a.createBufferSource(), f = a.createBiquadFilter(), g = a.createGain();
+  s.buffer = buf; f.type = 'bandpass'; f.frequency.value = freq; g.gain.value = vol;
+  s.connect(f).connect(g).connect(a.destination); s.start();
+}
+const sfx = {
+  bonk(s) { const v = clamp(s / 3, 0.25, 1); tone({ f: 340, f2: 80, type: 'triangle', dur: 0.2, vol: 0.6 * v }); noise(0.07, 0.6 * v, 600); },
+  clang(s) { const v = clamp(s / 3, 0.3, 1); tone({ f: 1250, f2: 1100, type: 'square', dur: 0.25, vol: 0.12 * v }); tone({ f: 1870, type: 'sine', dur: 0.4, vol: 0.2 * v }); },
+  pop() { tone({ f: 520, f2: 950, dur: 0.08, vol: 0.06 }); },
+  thud(s) { const v = clamp(s / 3, 0.2, 1); tone({ f: 130, f2: 55, type: 'sine', dur: 0.12, vol: 0.5 * v }); },
+  miss() { tone({ f: 300, f2: 180, type: 'sawtooth', dur: 0.15, vol: 0.04 }); },
+  tick() { tone({ f: 880, dur: 0.08, vol: 0.15 }); },
+  go() { tone({ f: 1320, dur: 0.25, vol: 0.2 }); },
+  start() { [523, 659, 784].forEach((f, i) => tone({ f, type: 'triangle', dur: 0.15, vol: 0.2, delay: i * 0.08 })); },
+  end() { [784, 659, 523, 392].forEach((f, i) => tone({ f, type: 'triangle', dur: 0.22, vol: 0.2, delay: i * 0.13 })); },
+};
+
+// ---------- Контроллеры ----------
+const factory = new XRControllerModelFactory();
+const hands = [0, 1].map(i => {
+  const ctrl = renderer.xr.getController(i);
+  const grip = renderer.xr.getControllerGrip(i);
+  grip.add(factory.createControllerModel(grip));
+  scene.add(ctrl); scene.add(grip);
+  const h = { i, ctrl, grip, input: null, squeeze: false, select: false, prevA: false };
+  ctrl.addEventListener('connected', e => { h.input = e.data; });
+  ctrl.addEventListener('disconnected', () => { h.input = null; if (heldBy === i) release(); });
+  ctrl.addEventListener('squeezestart', () => { h.squeeze = true; tryGrab(h); });
+  ctrl.addEventListener('selectstart', () => { h.select = true; tryGrab(h); });
+  ctrl.addEventListener('squeezeend', () => { h.squeeze = false; if (heldBy === i && !h.select) release(); });
+  ctrl.addEventListener('selectend', () => { h.select = false; if (heldBy === i && !h.squeeze) release(); });
+  return h;
+});
+function pulse(i, intensity, ms) {
+  const a = hands[i]?.input?.gamepad?.hapticActuators?.[0];
+  try { a?.pulse?.(intensity, ms); } catch (e) { }
+}
+
+let heldBy = -1, returning = 1, justMoved = true;
+const relPos = new THREE.Vector3(), relQuat = new THREE.Quaternion();
+const restPos = new THREE.Vector3(), restQuat = new THREE.Quaternion();
+const tmpV = new THREE.Vector3(), tmpV2 = new THREE.Vector3();
+
+function tryGrab(h) {
+  if (!renderer.xr.isPresenting) return;
+  if (heldBy === h.i) return;
+  const handPos = h.grip.position;
+  const headW = mallet.localToWorld(HEAD_LOCAL.clone());
+  if (heldBy >= 0 || handPos.distanceTo(mallet.position) < 0.35 || handPos.distanceTo(headW) < 0.35) {
+    heldBy = h.i; justMoved = true; pulse(h.i, 0.3, 40);
+  }
+}
+function release() {
+  if (heldBy < 0) return;
+  heldBy = -1; relPos.copy(mallet.position); relQuat.copy(mallet.quaternion); returning = 0; justMoved = true;
+}
+
+// ---------- Подстройка автомата под игрока ----------
+let needPlace = false, placeFrames = 0;
+function placeGameInFront() {
+  const cam = renderer.xr.getCamera();
+  const p = new THREE.Vector3(); cam.getWorldPosition(p);
+  const fwd = new THREE.Vector3(0, 0, -1).applyQuaternion(cam.getWorldQuaternion(new THREE.Quaternion()));
+  fwd.y = 0; if (fwd.lengthSq() < 1e-4) fwd.set(0, 0, -1); fwd.normalize();
+  const top = clamp(p.y - 0.5, 0.55, 1.25);
+  game.position.set(p.x + fwd.x * 0.55, top - TOP, p.z + fwd.z * 0.55);
+  game.rotation.y = Math.atan2(-fwd.x, -fwd.z);
+  if (heldBy < 0) returning = 1;
+}
+renderer.xr.addEventListener('sessionstart', () => { needPlace = true; placeFrames = 0; document.getElementById('info').style.display = 'none'; });
+renderer.xr.addEventListener('sessionend', () => {
+  heldBy = -1; returning = 1;
+  game.position.set(0, 0, -0.6); game.rotation.y = 0;
+  camera.position.copy(DESK_CAM_POS); camera.lookAt(DESK_CAM_LOOK);
+  document.getElementById('info').style.display = '';
+});
+
+// ---------- Игровая логика ----------
+const DURATION = 60;
+let state = 'idle', elapsed = 0, countdown = 0, score = 0, combo = 0, newBest = false, spawnTimer = 0, queue = [];
+let best = loadBest();
+function loadBest() { try { return +localStorage.getItem('mole_vr_best') || 0; } catch (e) { return 0; } }
+function saveBest(v) { try { localStorage.setItem('mole_vr_best', String(v)); } catch (e) { } }
+const multiplier = () => Math.min(5, 1 + Math.floor(combo / 5));
+
+let btnPress = 0;
+function startGame() {
+  btnPress = 0.18;
+  if (state === 'playing' || state === 'countdown') return;
+  state = 'countdown'; countdown = 3; score = 0; combo = 0; newBest = false; elapsed = 0; queue = [];
+  for (const m of moles) if (m.state !== 'down') { m.state = 'sinking'; m.t = 0; m.escaped = false; }
+  sfx.start();
+}
+function endGame() {
+  state = 'over';
+  for (const m of moles) if (m.state === 'rising' || m.state === 'up') { m.state = 'sinking'; m.t = 0; m.escaped = false; }
+  if (score > best) { best = score; newBest = true; saveBest(best); }
+  sfx.end();
+}
+
+const LINES = [[0, 1, 2], [3, 4, 5], [6, 7, 8], [0, 3, 6], [1, 4, 7], [2, 5, 8], [0, 4, 8], [2, 4, 6]];
+function spawnMole(idx) {
+  const m = moles[idx]; if (m.state !== 'down') return;
+  const p = elapsed / DURATION;
+  m.state = 'rising'; m.t = 0; m.escaped = false; m.cool = 0;
+  m.upDur = lerp(1.35, 0.62, p) * (0.85 + Math.random() * 0.3);
+  m.helmetOn = Math.random() < 0.05 + 0.3 * p;
+  m.helmetG.visible = m.helmetOn;
+  m.g.scale.set(1, 1, 1);
+  sfx.pop();
+}
+function spawnPattern() {
+  const p = elapsed / DURATION, r = Math.random();
+  const free = moles.filter(m => m.state === 'down').map(m => m.i);
+  if (!free.length) return;
+  if (p > 0.25 && r < 0.18) {
+    const L = LINES[Math.floor(Math.random() * LINES.length)];
+    const seq = Math.random() < 0.5 ? L : [...L].reverse();
+    seq.forEach((idx, k) => queue.push({ at: elapsed + k * 0.18, idx }));
+  } else {
+    const n = (p > 0.1 && r < 0.5) ? 2 : 1;
+    for (let k = 0; k < n && free.length; k++) spawnMole(free.splice(Math.floor(Math.random() * free.length), 1)[0]);
+  }
+}
+
+const isHittable = m => (m.state === 'up' || (m.state === 'rising' && m.t > 0.05)) && m.cool <= 0;
+function moleHeadWorld(m) { return m.g.localToWorld(tmpV2.set(0, 0.165, 0)); }
+
+function hitMole(m, speed, hand) {
+  const pos = moleHeadWorld(m).clone();
+  if (m.helmetOn) {
+    m.helmetOn = false; m.helmetG.visible = false; flyHelmet(m);
+    m.cool = 0.25; m.t = Math.min(m.t, m.upDur * 0.4);
+    score += 2; sfx.clang(speed); popup('ДЗЫНЬ! +2', '#ffe066', pos);
+    if (hand >= 0) pulse(hand, clamp(speed / 3, 0.4, 1), 60);
+    return;
+  }
+  m.state = 'hit'; m.t = 0;
+  combo++;
+  const mult = multiplier(), pts = 10 * mult;
+  if (state === 'playing') score += pts;
+  sfx.bonk(speed);
+  popup(mult > 1 ? `+${pts} ×${mult}` : `+${pts}`, mult > 1 ? '#ff9df0' : '#ffffff', pos);
+  if (hand >= 0) pulse(hand, clamp(speed / 4, 0.25, 1), 50 + Math.min(80, speed * 20));
+}
+
+function updateGame(dt) {
+  if (btnPress > 0) btnPress -= dt;
+  startBtn.position.y = TOP + 0.035 - (btnPress > 0 ? 0.014 : 0);
+  if (state === 'countdown') {
+    const before = Math.ceil(countdown);
+    countdown -= dt;
+    if (countdown <= 0) { state = 'playing'; spawnTimer = 0.3; sfx.go(); }
+    else if (Math.ceil(countdown) !== before) sfx.tick();
+  } else if (state === 'playing') {
+    elapsed += dt;
+    if (elapsed >= DURATION) { endGame(); return; }
+    spawnTimer -= dt;
+    if (spawnTimer <= 0) { spawnPattern(); spawnTimer = lerp(1.1, 0.48, elapsed / DURATION) * (0.8 + Math.random() * 0.4); }
+    for (let k = queue.length - 1; k >= 0; k--) if (queue[k].at <= elapsed) { spawnMole(queue[k].idx); queue.splice(k, 1); }
+  }
+}
+
+function updateMoles(dt) {
+  for (const m of moles) {
+    m.t += dt; if (m.cool > 0) m.cool -= dt;
+    const g = m.g;
+    if (m.state === 'rising') {
+      const k = clamp(m.t / 0.15, 0, 1); g.position.y = lerp(DOWN_Y, UP_Y, 1 - (1 - k) * (1 - k));
+      if (k >= 1) { m.state = 'up'; m.t = 0; }
+    } else if (m.state === 'up') {
+      g.position.y = UP_Y + Math.sin(m.t * 12) * 0.004;
+      if (m.t >= m.upDur) {
+        m.state = 'sinking'; m.t = 0; m.escaped = true;
+        if (state === 'playing') { if (combo >= 5) popup('комбо сброшено', '#ff8080', moleHeadWorld(m).clone()); combo = 0; sfx.miss(); }
+      }
+    } else if (m.state === 'sinking') {
+      const k = clamp(m.t / 0.15, 0, 1); g.position.y = lerp(UP_Y, DOWN_Y, k * k);
+      if (k >= 1) { m.state = 'down'; g.position.y = DOWN_Y; }
+    } else if (m.state === 'hit') {
+      const k = clamp(m.t / 0.2, 0, 1);
+      g.scale.set(1 + 0.25 * (1 - k), lerp(0.55, 1, k), 1 + 0.25 * (1 - k));
+      g.position.y = lerp(UP_Y - 0.04, DOWN_Y, k * k);
+      if (k >= 1) { m.state = 'down'; g.scale.set(1, 1, 1); g.position.y = DOWN_Y; }
+    }
+  }
+}
+
+// ---------- Эффекты: всплывающие очки, улетающие каски ----------
+const popups = [], flying = [];
+function popup(text, color, pos) {
+  const { t } = textCanvas(384, 96, (x, w, h) => {
+    x.font = 'bold 60px system-ui, sans-serif'; x.textAlign = 'center'; x.textBaseline = 'middle';
+    x.lineWidth = 10; x.strokeStyle = '#000'; x.strokeText(text, w / 2, h / 2); x.fillStyle = color; x.fillText(text, w / 2, h / 2);
+  });
+  const s = new THREE.Sprite(new THREE.SpriteMaterial({ map: t, transparent: true, depthTest: false }));
+  s.scale.set(0.24, 0.06, 1); s.position.copy(pos).y += 0.08; s.renderOrder = 10;
+  scene.add(s); popups.push({ s, t: 0 });
+}
+function flyHelmet(m) {
+  const h = new THREE.Mesh(new THREE.SphereGeometry(0.073, 12, 6, 0, Math.PI * 2, 0, Math.PI / 2), helmetMat);
+  m.helmetG.getWorldPosition(h.position);
+  h.quaternion.copy(game.quaternion);
+  scene.add(h);
+  const side = new THREE.Vector3((Math.random() - 0.5) * 1.2, 2.2, (Math.random() - 0.2) * 0.8).applyQuaternion(game.quaternion);
+  flying.push({ h, v: side, t: 0, spin: new THREE.Vector3(Math.random() * 10, Math.random() * 10, Math.random() * 10) });
+}
+function updateFx(dt) {
+  for (let i = popups.length - 1; i >= 0; i--) {
+    const p = popups[i]; p.t += dt; p.s.position.y += dt * 0.25; p.s.material.opacity = 1 - p.t / 0.9;
+    if (p.t > 0.9) { scene.remove(p.s); p.s.material.map.dispose(); p.s.material.dispose(); popups.splice(i, 1); }
+  }
+  for (let i = flying.length - 1; i >= 0; i--) {
+    const f = flying[i]; f.t += dt; f.v.y -= 9.8 * dt; f.h.position.addScaledVector(f.v, dt);
+    f.h.rotation.x += f.spin.x * dt; f.h.rotation.z += f.spin.z * dt;
+    if (f.t > 1.2) { scene.remove(f.h); f.h.geometry.dispose(); flying.splice(i, 1); }
+  }
+}
+
+// ---------- Экран ----------
+let screenKey = '';
+function drawScreen() {
+  const left = Math.max(0, Math.ceil(DURATION - elapsed));
+  const xr = renderer.xr.isPresenting;
+  const key = [state, score, combo, left, Math.ceil(countdown), best, newBest, xr].join('|');
+  if (key === screenKey) return; screenKey = key;
+  const x = scr.x, W = 1024, H = 480;
+  const g = x.createLinearGradient(0, 0, 0, H); g.addColorStop(0, '#10243a'); g.addColorStop(1, '#071018');
+  x.fillStyle = g; x.fillRect(0, 0, W, H);
+  x.strokeStyle = '#ffcf5a'; x.lineWidth = 10; x.strokeRect(10, 10, W - 20, H - 20);
+  x.textAlign = 'center'; x.textBaseline = 'middle';
+  const big = (t, y, s, c = '#ffcf5a') => { x.font = `bold ${s}px system-ui, sans-serif`; x.fillStyle = c; x.fillText(t, W / 2, y); };
+  const small = (t, y, s = 40, c = '#e6edf5') => { x.font = `${s}px system-ui, sans-serif`; x.fillStyle = c; x.fillText(t, W / 2, y); };
+  if (state === 'idle') {
+    big('УБЕЙ КРОТА', 110, 100);
+    small(xr ? 'Возьми молоток (боковая кнопка хвата)' : 'Води мышью и кликай по кротам', 225);
+    small(xr ? 'и ударь по красной кнопке СТАРТ' : 'Клик по красной кнопке — СТАРТ', 280);
+    small('Каска защищает крота от первого удара', 345, 32, '#9fb3c8');
+    small('Рекорд: ' + best, 415, 44, '#9fe870');
+  } else if (state === 'countdown') {
+    big(String(Math.ceil(countdown)), 245, 260);
+  } else if (state === 'playing') {
+    x.textAlign = 'left'; x.font = 'bold 120px system-ui, sans-serif'; x.fillStyle = '#ffcf5a'; x.fillText(String(score), 60, 140);
+    x.font = '40px system-ui, sans-serif'; x.fillStyle = '#e6edf5'; x.fillText('очки', 64, 230);
+    x.textAlign = 'right'; x.font = 'bold 120px system-ui, sans-serif'; x.fillStyle = left <= 10 ? '#ff6b6b' : '#ffffff'; x.fillText(String(left), W - 60, 140);
+    x.font = '40px system-ui, sans-serif'; x.fillStyle = '#e6edf5'; x.fillText('секунд', W - 64, 230);
+    x.textAlign = 'center'; const mult = multiplier();
+    x.font = 'bold 64px system-ui, sans-serif'; x.fillStyle = mult > 1 ? '#ff9df0' : '#5f7a94';
+    x.fillText(mult > 1 ? `КОМБО ×${mult}` : `комбо: ${combo}`, W / 2, 340);
+    x.font = '34px system-ui, sans-serif'; x.fillStyle = '#9fe870'; x.fillText('Рекорд: ' + best, W / 2, 420);
+  } else if (state === 'over') {
+    big('ИГРА ОКОНЧЕНА', 95, 84);
+    big(String(score), 215, 140, '#ffffff');
+    small(newBest ? 'Новый рекорд!' : 'Рекорд: ' + best, 320, 54, newBest ? '#ff9df0' : '#9fe870');
+    small('Ударь СТАРТ, чтобы сыграть ещё', 405, 38);
+  }
+  scr.t.needsUpdate = true;
+}
+
+// ---------- Управление мышью (режим без шлема, как в видео) ----------
+const raycaster = new THREE.Raycaster(), ndc = new THREE.Vector2(-10, -10);
+const deskTarget = new THREE.Vector3(0, TOP + 0.17, -0.6);
+let swing = -1, pending = null;
+renderer.domElement.addEventListener('pointermove', e => {
+  ndc.set(e.clientX / innerWidth * 2 - 1, -(e.clientY / innerHeight) * 2 + 1);
+});
+renderer.domElement.addEventListener('pointerdown', e => {
+  if (renderer.xr.isPresenting) return;
+  ndc.set(e.clientX / innerWidth * 2 - 1, -(e.clientY / innerHeight) * 2 + 1);
+  raycaster.setFromCamera(ndc, camera);
+  const hits = raycaster.intersectObjects([startBtn, panel, body, ...moles.map(m => m.g)], true);
+  pending = null;
+  if (hits.length) {
+    const o = hits[0].object;
+    if (o === startBtn) pending = 'start';
+    else if (o.userData.mole) pending = o.userData.mole;
+  }
+  swing = 0;
+});
+function updateDeskTarget() {
+  raycaster.setFromCamera(ndc, camera);
+  const hit = raycaster.intersectObjects(moles.map(m => m.g), true)[0];
+  if (hit && isHittable(hit.object.userData.mole)) { deskTarget.copy(moleHeadWorld(hit.object.userData.mole)); return; }
+  const plane = new THREE.Plane(new THREE.Vector3(0, 1, 0), -(game.position.y + TOP + 0.12));
+  const p = new THREE.Vector3();
+  if (raycaster.ray.intersectPlane(plane, p)) {
+    const local = game.worldToLocal(p.clone());
+    local.x = clamp(local.x, -0.55, 0.55); local.z = clamp(local.z, -0.33, 0.33);
+    deskTarget.copy(game.localToWorld(local));
+  }
+}
+
+// ---------- Поза молотка ----------
+const prevHead = new THREE.Vector3(), headW = new THREE.Vector3();
+let speed = 0;
+function updateMallet(dt, xr) {
+  game.updateMatrixWorld();
+  restAnchor.getWorldPosition(restPos); restAnchor.getWorldQuaternion(restQuat);
+  if (xr && heldBy >= 0) {
+    const g = hands[heldBy].grip;
+    mallet.position.copy(g.position);
+    mallet.quaternion.copy(g.quaternion).multiply(HOLD_OFFSET);
+  } else if (xr) {
+    if (returning < 1) {
+      returning = Math.min(1, returning + dt / 0.45);
+      const k = returning * returning * (3 - 2 * returning);
+      mallet.position.lerpVectors(relPos, restPos, k);
+      mallet.quaternion.slerpQuaternions(relQuat, restQuat, k);
+    } else { mallet.position.copy(restPos); mallet.quaternion.copy(restQuat); }
+  } else {
+    updateDeskTarget();
+    let lift = 0.12;
+    if (swing >= 0) {
+      const prev = swing; swing += dt / 0.16;
+      lift = 0.12 * (1 - Math.sin(Math.PI * Math.min(swing, 1)));
+      if (prev < 0.5 && swing >= 0.5) deskStrike();
+      if (swing >= 1) swing = -1;
+    }
+    const head = deskTarget.clone(); head.y += lift;
+    const origin = head.clone().add(tmpV.set(0.04, 0.17, 0.26));
+    mallet.position.copy(origin);
+    mallet.lookAt(origin.clone().multiplyScalar(2).sub(head));
+  }
+  mallet.updateMatrixWorld();
+  headW.copy(HEAD_LOCAL).applyMatrix4(mallet.matrixWorld);
+  speed = justMoved ? 0 : headW.distanceTo(prevHead) / Math.max(dt, 1 / 120);
+  justMoved = false;
+}
+function deskStrike() {
+  if (pending === 'start') { startGame(); return; }
+  if (pending && isHittable(pending)) { hitMole(pending, 2.5, -1); return; }
+  sfx.thud(1.5);
+}
+
+// ---------- Удары в VR ----------
+function vrUpdate() {
+  // кнопка A/X — подвинуть автомат к себе
+  for (const h of hands) {
+    const a = !!h.input?.gamepad?.buttons?.[4]?.pressed;
+    if (a && !h.prevA) placeGameInFront();
+    h.prevA = a;
+  }
+  // старт касанием контроллера
+  const btnW = startBtn.getWorldPosition(new THREE.Vector3());
+  if (state === 'idle' || state === 'over') {
+    for (const h of hands) if (h.input && h.grip.position.distanceTo(btnW) < 0.07) { startGame(); pulse(h.i, 0.5, 60); }
+  }
+  if (heldBy < 0) return;
+  if ((state === 'idle' || state === 'over') && headW.distanceTo(btnW) < 0.09 && speed > 0.4) { startGame(); pulse(heldBy, 0.6, 60); sfx.thud(speed); }
+  let hitAny = false;
+  for (const m of moles) {
+    if (!isHittable(m)) continue;
+    if (headW.distanceTo(moleHeadWorld(m)) < 0.12 && speed > 0.6) { hitMole(m, speed, heldBy); hitAny = true; }
+  }
+  // удар по полю мимо крота
+  const panelY = game.position.y + TOP + 0.05;
+  if (!hitAny && prevHead.y > panelY && headW.y <= panelY && speed > 0.8) {
+    const l = game.worldToLocal(headW.clone());
+    if (Math.abs(l.x) < 0.55 && Math.abs(l.z) < 0.33) { sfx.thud(speed); pulse(heldBy, clamp(speed / 6, 0.15, 0.6), 30); }
+  }
+}
+
+// ---------- Главный цикл ----------
+const clock = new THREE.Clock();
+renderer.setAnimationLoop(() => {
+  const dt = Math.min(clock.getDelta(), 0.05);
+  const xr = renderer.xr.isPresenting;
+  if (xr && needPlace && ++placeFrames > 5) { placeGameInFront(); needPlace = false; }
+  updateMallet(dt, xr);
+  updateGame(dt);
+  updateMoles(dt);
+  if (xr) vrUpdate();
+  prevHead.copy(headW);
+  updateFx(dt);
+  drawScreen();
+  renderer.render(scene, camera);
+});
+</script>
+</body>
+</html>
